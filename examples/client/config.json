@@ -1,0 +1,5 @@
+{
+  "target_ip": "1.1.1.1",
+  "port": 5555,
+  "session_timeout_seconds": 30
+}

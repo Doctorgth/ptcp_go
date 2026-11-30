@@ -21,10 +21,12 @@ type Server struct {
 	timeout   time.Duration
 	tlsConfig *tls.Config
 
+	lnMu       sync.Mutex
 	ln         net.Listener
 	sessionsMu sync.Mutex
 	sessions   map[string]*Socket
 
+	acceptMu       sync.RWMutex
 	appConnections chan *Socket
 	closedCh       chan struct{}
 	closeOnce      sync.Once
@@ -54,20 +56,32 @@ func (s *Server) Start() error {
 	if err != nil {
 		return err
 	}
+	s.lnMu.Lock()
+	select {
+	case <-s.closedCh:
+		s.lnMu.Unlock()
+		_ = ln.Close()
+		return ErrServerClosed
+	default:
+	}
 	s.ln = ln
+	s.lnMu.Unlock()
 	log.Printf("PTCP: Server listening on %s", addr)
 
-	go s.acceptLoop()
+	go s.acceptLoop(ln)
 	go s.garbageCollector()
 	return nil
 }
 
 // Addr returns the listener's network address once Start has succeeded.
 func (s *Server) Addr() net.Addr {
-	if s.ln == nil {
+	s.lnMu.Lock()
+	ln := s.ln
+	s.lnMu.Unlock()
+	if ln == nil {
 		return nil
 	}
-	return s.ln.Addr()
+	return ln.Addr()
 }
 
 // Accept waits for and returns the next established logical APTCP socket.
@@ -92,14 +106,19 @@ func (s *Server) Close() error {
 	var err error
 	s.closeOnce.Do(func() {
 		close(s.closedCh)
-		if s.ln != nil {
-			err = s.ln.Close()
+		s.lnMu.Lock()
+		ln := s.ln
+		s.lnMu.Unlock()
+		if ln != nil {
+			err = ln.Close()
 		}
+		s.acceptMu.Lock()
 		for {
 			select {
 			case sock := <-s.appConnections:
 				_ = sock.Close()
 			default:
+				s.acceptMu.Unlock()
 				return
 			}
 		}
@@ -128,9 +147,9 @@ func (s *Server) removeSession(sessionID []byte) {
 	s.sessionsMu.Unlock()
 }
 
-func (s *Server) acceptLoop() {
+func (s *Server) acceptLoop(ln net.Listener) {
 	for {
-		rawConn, err := s.ln.Accept()
+		rawConn, err := ln.Accept()
 		if err != nil {
 			select {
 			case <-s.closedCh:
@@ -245,10 +264,20 @@ func (s *Server) handleClient(rawConn net.Conn) {
 
 		sock.startReadLoop(conn, 1)
 
+		s.acceptMu.RLock()
+		select {
+		case <-s.closedCh:
+			s.acceptMu.RUnlock()
+			_ = sock.Close()
+			return
+		default:
+		}
 		select {
 		case s.appConnections <- sock:
+			s.acceptMu.RUnlock()
 			log.Printf("PTCP: New session generated: %x", sessID)
 		case <-s.closedCh:
+			s.acceptMu.RUnlock()
 			_ = sock.Close()
 		}
 
@@ -311,26 +340,42 @@ func (s *Server) handleClient(rawConn net.Conn) {
 
 		_ = conn.SetDeadline(time.Time{})
 
-		sock.sendMu.Lock()
-		toReplay := sock.collectRetransAfter(clientRecvSeq)
-
+		// Detach and close the previous physical connection before acquiring sendMu,
+		// so a blocked Write() on a half-open socket (including TLS) unblocks immediately.
 		sock.stateMu.Lock()
-		if sock.State() == StateClosed {
+		if sock.State() == StateClosed || sock.closing {
 			sock.stateMu.Unlock()
-			sock.sendMu.Unlock()
+			_ = conn.SetDeadline(time.Now())
 			_ = conn.Close()
 			return
 		}
 		oldConn := sock.conn
+		sock.conn = nil
+		sock.connGen++
+		resumeGen := sock.connGen
+		sock.setState(StateResuming)
+		sock.stateMu.Unlock()
+
+		if oldConn != nil {
+			forceCloseConn(oldConn)
+		}
+
+		sock.sendMu.Lock()
+		sock.stateMu.Lock()
+		if sock.State() == StateClosed || sock.closing || sock.connGen != resumeGen {
+			sock.stateMu.Unlock()
+			sock.sendMu.Unlock()
+			_ = conn.SetDeadline(time.Now())
+			_ = conn.Close()
+			return
+		}
 		sock.conn = conn
 		sock.connGen++
 		gen := sock.connGen
 		sock.setState(StateEstablished)
 		sock.stateMu.Unlock()
 
-		if oldConn != nil {
-			_ = oldConn.Close()
-		}
+		toReplay := sock.collectRetransAfter(clientRecvSeq)
 
 		var ackPayload [8]byte
 		binary.BigEndian.PutUint64(ackPayload[:], sock.RecvSeq())

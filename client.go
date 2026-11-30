@@ -27,6 +27,8 @@ type Client struct {
 
 	dhPrivate *big.Int
 
+	pendingConnMu       sync.Mutex
+	pendingConn         net.Conn
 	ctx                 context.Context
 	cancel              context.CancelFunc
 	closedCh            chan struct{}
@@ -37,6 +39,7 @@ type Client struct {
 	connectStarted      bool
 	connectErrMu        sync.Mutex
 	connectErr          error
+	connectSucceeded    bool
 	connectionStartTime time.Time
 }
 
@@ -97,11 +100,42 @@ func (c *Client) triggerReconnect() {
 	}
 }
 
+func (c *Client) setPendingConn(conn net.Conn) bool {
+	c.pendingConnMu.Lock()
+	defer c.pendingConnMu.Unlock()
+	select {
+	case <-c.closedCh:
+		return false
+	default:
+	}
+	c.pendingConn = conn
+	return true
+}
+
+func (c *Client) clearPendingConn(conn net.Conn) {
+	c.pendingConnMu.Lock()
+	if c.pendingConn == conn {
+		c.pendingConn = nil
+	}
+	c.pendingConnMu.Unlock()
+}
+
+func (c *Client) closePendingConn() {
+	c.pendingConnMu.Lock()
+	conn := c.pendingConn
+	c.pendingConn = nil
+	c.pendingConnMu.Unlock()
+	if conn != nil {
+		forceCloseConn(conn)
+	}
+}
+
 func (c *Client) stopMaintain() {
 	c.stopOnce.Do(func() {
 		c.cancel()
 		close(c.closedCh)
 	})
+	c.closePendingConn()
 	c.finishConnect(ErrClosed)
 }
 
@@ -111,6 +145,7 @@ func (c *Client) finishConnect(err error) {
 		if c.connectErr == nil {
 			c.connectErr = err
 		}
+		c.connectSucceeded = (c.connectErr == nil)
 		c.connectErrMu.Unlock()
 		close(c.connectDone)
 	})
@@ -131,6 +166,7 @@ func (c *Client) Close() error {
 		c.cancel()
 		close(c.closedCh)
 	})
+	c.closePendingConn()
 	err := c.Socket.Close()
 	c.finishConnect(ErrClosed)
 	return err
@@ -173,10 +209,12 @@ func (c *Client) ConnectContext(ctx context.Context) error {
 		return ctx.Err()
 	}
 
-	if c.State() == StateClosed {
-		c.connectErrMu.Lock()
-		err := c.connectErr
-		c.connectErrMu.Unlock()
+	c.connectErrMu.Lock()
+	succeeded := c.connectSucceeded
+	err := c.connectErr
+	c.connectErrMu.Unlock()
+
+	if !succeeded {
 		if err != nil {
 			return err
 		}
@@ -292,7 +330,9 @@ func (c *Client) maintainConnection() {
 					}
 				} else {
 					rem := c.timeout - time.Since(c.DisconnectTime())
-					if rem > 0 && rem < wait {
+					if rem <= 0 {
+						wait = time.Millisecond
+					} else if rem < wait {
 						wait = rem
 					}
 					log.Printf("PTCP: Network down / Reconnect failed (%v). Retrying... (%ds left)", attemptErr, int(rem.Seconds()))
@@ -317,6 +357,12 @@ func (c *Client) maintainConnection() {
 }
 
 func (c *Client) performInitialHandshake(conn net.Conn) error {
+	if !c.setPendingConn(conn) {
+		_ = conn.Close()
+		return ErrClosed
+	}
+	defer c.clearPendingConn(conn)
+
 	pubBytes := dhPublicKeyBytes(c.dhPrivate)
 	frame := packFrame(FrameHandshakeInit, pubBytes)
 
@@ -373,6 +419,12 @@ func (c *Client) performInitialHandshake(conn net.Conn) error {
 }
 
 func (c *Client) performResume(conn net.Conn) error {
+	if !c.setPendingConn(conn) {
+		_ = conn.Close()
+		return ErrClosed
+	}
+	defer c.clearPendingConn(conn)
+
 	c.stateMu.Lock()
 	if c.State() == StateClosed {
 		c.stateMu.Unlock()

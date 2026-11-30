@@ -26,6 +26,7 @@ type Socket struct {
 	conn           net.Conn
 	connGen        uint64
 	disconnectTime time.Time
+	closing        bool
 
 	sessionID  []byte
 	sessionKey []byte
@@ -45,6 +46,7 @@ type Socket struct {
 	recvDrainCond *sync.Cond
 	recvSeq       uint64
 	appRecvBuffer []byte
+	appRecvOff    int
 
 	onClose      func()
 	onDisconnect func()
@@ -119,6 +121,7 @@ func (s *Socket) HasConn() bool {
 }
 
 // SetBufferSizeLimit sets the maximum buffer limit in bytes for send backpressure and recv flow control.
+// A limit <= 0 disables buffer limiting (unlimited).
 func (s *Socket) SetBufferSizeLimit(limit int) {
 	s.bufMu.Lock()
 	s.bufferSizeLimit = limit
@@ -148,7 +151,7 @@ func (s *Socket) RetransBufferSize() int {
 func (s *Socket) AppRecvBufferLen() int {
 	s.recvMu.Lock()
 	defer s.recvMu.Unlock()
-	return len(s.appRecvBuffer)
+	return len(s.appRecvBuffer) - s.appRecvOff
 }
 
 // SendSeq returns the current outbound sequence number.
@@ -198,13 +201,36 @@ func (s *Socket) SendFrame(ftype FrameType, payload []byte) bool {
 
 // Send buffers data for reliable delivery and transmits it if the session is ESTABLISHED.
 // Blocks when the retransmission buffer exceeds bufferSizeLimit (backpressure).
+// Payloads exceeding the maximum frame size are automatically chunked.
 func (s *Socket) Send(data []byte) (bool, error) {
+	if s.State() == StateClosed {
+		return false, ErrClosed
+	}
+	if len(data) == 0 {
+		return true, nil
+	}
+
+	for len(data) > 0 {
+		chunkLen := len(data)
+		if chunkLen > maxDataPayloadSize {
+			chunkLen = maxDataPayloadSize
+		}
+		ok, err := s.sendChunk(data[:chunkLen])
+		if !ok || err != nil {
+			return ok, err
+		}
+		data = data[chunkLen:]
+	}
+	return true, nil
+}
+
+func (s *Socket) sendChunk(data []byte) (bool, error) {
 	if s.State() == StateClosed {
 		return false, ErrClosed
 	}
 
 	s.bufMu.Lock()
-	for s.currentRetransSize >= s.bufferSizeLimit && s.State() != StateClosed {
+	for s.bufferSizeLimit > 0 && s.currentRetransSize >= s.bufferSizeLimit && s.State() != StateClosed {
 		s.drainCond.Wait()
 	}
 	if s.State() == StateClosed {
@@ -242,6 +268,12 @@ func (s *Socket) Send(data []byte) (bool, error) {
 
 // Write implements io.Writer on top of Send.
 func (s *Socket) Write(p []byte) (int, error) {
+	if s.State() == StateClosed {
+		return 0, ErrClosed
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
 	ok, err := s.Send(p)
 	if !ok {
 		if err != nil {
@@ -252,45 +284,65 @@ func (s *Socket) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// Recv reads up to size bytes from the logical stream, blocking until data arrives or the socket closes.
-// Returns (nil, io.EOF) when the socket is closed and no buffered data remains.
-func (s *Socket) Recv(size int) ([]byte, error) {
-	if size <= 0 {
-		return []byte{}, nil
-	}
-
-	s.recvMu.Lock()
-	defer s.recvMu.Unlock()
-
-	for len(s.appRecvBuffer) == 0 && s.State() != StateClosed {
-		s.recvCond.Wait()
-	}
-
-	if len(s.appRecvBuffer) == 0 && s.State() == StateClosed {
-		return nil, io.EOF
-	}
-
-	n := size
-	if n > len(s.appRecvBuffer) {
-		n = len(s.appRecvBuffer)
-	}
-	ret := make([]byte, n)
-	copy(ret, s.appRecvBuffer[:n])
-
-	remaining := len(s.appRecvBuffer) - n
-	copy(s.appRecvBuffer, s.appRecvBuffer[n:])
-	s.appRecvBuffer = s.appRecvBuffer[:remaining]
-	if remaining == 0 && cap(s.appRecvBuffer) > 64*1024 {
-		s.appRecvBuffer = nil
+func (s *Socket) consumeRecvLocked(n int) {
+	s.appRecvOff += n
+	unread := len(s.appRecvBuffer) - s.appRecvOff
+	if unread == 0 {
+		s.appRecvOff = 0
+		if cap(s.appRecvBuffer) > 64*1024 {
+			s.appRecvBuffer = nil
+		} else {
+			s.appRecvBuffer = s.appRecvBuffer[:0]
+		}
+	} else if s.appRecvOff > 64*1024 && s.appRecvOff >= len(s.appRecvBuffer)/2 {
+		copy(s.appRecvBuffer, s.appRecvBuffer[s.appRecvOff:])
+		s.appRecvBuffer = s.appRecvBuffer[:unread]
+		s.appRecvOff = 0
 	}
 
 	s.bufMu.Lock()
 	limit := s.bufferSizeLimit
 	s.bufMu.Unlock()
 
-	if len(s.appRecvBuffer) < limit {
+	if limit <= 0 || unread < limit {
 		s.recvDrainCond.Broadcast()
 	}
+}
+
+// Recv reads up to size bytes from the logical stream, blocking until data arrives or the socket closes.
+// Returns (nil, io.EOF) when the socket is closed and no buffered data remains.
+func (s *Socket) Recv(size int) ([]byte, error) {
+	if size <= 0 {
+		if s.State() == StateClosed {
+			s.recvMu.Lock()
+			empty := len(s.appRecvBuffer)-s.appRecvOff == 0
+			s.recvMu.Unlock()
+			if empty {
+				return nil, io.EOF
+			}
+		}
+		return []byte{}, nil
+	}
+
+	s.recvMu.Lock()
+	defer s.recvMu.Unlock()
+
+	for len(s.appRecvBuffer)-s.appRecvOff == 0 && s.State() != StateClosed {
+		s.recvCond.Wait()
+	}
+
+	unread := len(s.appRecvBuffer) - s.appRecvOff
+	if unread == 0 && s.State() == StateClosed {
+		return nil, io.EOF
+	}
+
+	n := size
+	if n > unread {
+		n = unread
+	}
+	ret := make([]byte, n)
+	copy(ret, s.appRecvBuffer[s.appRecvOff:s.appRecvOff+n])
+	s.consumeRecvLocked(n)
 
 	return ret, nil
 }
@@ -304,29 +356,17 @@ func (s *Socket) Read(p []byte) (int, error) {
 	s.recvMu.Lock()
 	defer s.recvMu.Unlock()
 
-	for len(s.appRecvBuffer) == 0 && s.State() != StateClosed {
+	for len(s.appRecvBuffer)-s.appRecvOff == 0 && s.State() != StateClosed {
 		s.recvCond.Wait()
 	}
 
-	if len(s.appRecvBuffer) == 0 && s.State() == StateClosed {
+	unread := len(s.appRecvBuffer) - s.appRecvOff
+	if unread == 0 && s.State() == StateClosed {
 		return 0, io.EOF
 	}
 
-	n := copy(p, s.appRecvBuffer)
-	remaining := len(s.appRecvBuffer) - n
-	copy(s.appRecvBuffer, s.appRecvBuffer[n:])
-	s.appRecvBuffer = s.appRecvBuffer[:remaining]
-	if remaining == 0 && cap(s.appRecvBuffer) > 64*1024 {
-		s.appRecvBuffer = nil
-	}
-
-	s.bufMu.Lock()
-	limit := s.bufferSizeLimit
-	s.bufMu.Unlock()
-
-	if len(s.appRecvBuffer) < limit {
-		s.recvDrainCond.Broadcast()
-	}
+	n := copy(p, s.appRecvBuffer[s.appRecvOff:])
+	s.consumeRecvLocked(n)
 
 	return n, nil
 }
@@ -337,36 +377,35 @@ func (s *Socket) Close() error {
 }
 
 func (s *Socket) closeInternal(sendCloseFrame bool) error {
-	if s.State() == StateClosed {
+	s.stateMu.Lock()
+	if s.State() == StateClosed || s.closing {
+		s.stateMu.Unlock()
 		return nil
 	}
+	s.closing = true
+	conn := s.conn
+	sessID := s.sessionID
+	sessKey := s.sessionKey
+	st := s.State()
+	s.stateMu.Unlock()
 
-	if sendCloseFrame {
-		s.stateMu.Lock()
-		conn := s.conn
-		sessID := s.sessionID
-		sessKey := s.sessionKey
-		st := s.State()
-		s.stateMu.Unlock()
-
-		if conn != nil && st != StateDisconnectedWaiting && st != StateClosed {
-			var payload []byte
-			if len(sessKey) > 0 && len(sessID) > 0 {
-				nonce := make([]byte, nonceLen)
-				_, _ = io.ReadFull(rand.Reader, nonce)
-				sig := computeHMAC(sessKey, sessID, nonce, []byte("CLOSE"))
-				payload = make([]byte, nonceLen+sessionIDLen+hmacLen)
-				copy(payload[:nonceLen], nonce)
-				copy(payload[nonceLen:nonceLen+sessionIDLen], sessID)
-				copy(payload[nonceLen+sessionIDLen:], sig)
-			}
-			frame := packFrame(FrameClose, payload)
-			s.writeMu.Lock()
-			_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
-			_, _ = conn.Write(frame)
-			_ = conn.SetWriteDeadline(time.Time{})
-			s.writeMu.Unlock()
+	if sendCloseFrame && conn != nil && st != StateDisconnectedWaiting && st != StateClosed {
+		var payload []byte
+		if len(sessKey) > 0 && len(sessID) > 0 {
+			nonce := make([]byte, nonceLen)
+			_, _ = io.ReadFull(rand.Reader, nonce)
+			sig := computeHMAC(sessKey, sessID, nonce, []byte("CLOSE"))
+			payload = make([]byte, nonceLen+sessionIDLen+hmacLen)
+			copy(payload[:nonceLen], nonce)
+			copy(payload[nonceLen:nonceLen+sessionIDLen], sessID)
+			copy(payload[nonceLen+sessionIDLen:], sig)
 		}
+		frame := packFrame(FrameClose, payload)
+		s.writeMu.Lock()
+		_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+		_, _ = conn.Write(frame)
+		_ = conn.SetWriteDeadline(time.Time{})
+		s.writeMu.Unlock()
 	}
 
 	s.stateMu.Lock()
@@ -375,7 +414,7 @@ func (s *Socket) closeInternal(sendCloseFrame bool) error {
 		return nil
 	}
 	s.setState(StateClosed)
-	conn := s.conn
+	conn = s.conn
 	s.conn = nil
 	s.connGen++
 	onClose := s.onClose
@@ -452,8 +491,13 @@ func (s *Socket) readLoop(conn net.Conn, gen uint64) {
 			limit := s.bufferSizeLimit
 			s.bufMu.Unlock()
 
+			s.stateMu.Lock()
+			active := s.conn == conn && s.connGen == gen
+			s.stateMu.Unlock()
+
 			st := s.State()
-			if len(s.appRecvBuffer) < limit || st == StateClosed || st == StateDisconnectedWaiting {
+			unread := len(s.appRecvBuffer) - s.appRecvOff
+			if !active || limit <= 0 || unread < limit || st == StateClosed || st == StateDisconnectedWaiting {
 				break
 			}
 			s.recvDrainCond.Wait()
@@ -494,6 +538,12 @@ func (s *Socket) processFrame(ftype FrameType, payload []byte) {
 		s.recvMu.Lock()
 		if seq == s.recvSeq+1 {
 			s.recvSeq = seq
+			if s.appRecvOff > 0 && len(s.appRecvBuffer)+len(data) > cap(s.appRecvBuffer) {
+				unread := len(s.appRecvBuffer) - s.appRecvOff
+				copy(s.appRecvBuffer, s.appRecvBuffer[s.appRecvOff:])
+				s.appRecvBuffer = s.appRecvBuffer[:unread]
+				s.appRecvOff = 0
+			}
 			s.appRecvBuffer = append(s.appRecvBuffer, data...)
 			s.recvCond.Broadcast()
 		}
@@ -550,7 +600,7 @@ func (s *Socket) clearAckedLocked(ackSeq uint64) {
 			delete(s.retransBuffer, k)
 		}
 	}
-	if s.currentRetransSize < s.bufferSizeLimit {
+	if s.bufferSizeLimit <= 0 || s.currentRetransSize < s.bufferSizeLimit {
 		s.drainCond.Broadcast()
 	}
 	s.bufMu.Unlock()
@@ -569,7 +619,7 @@ func (s *Socket) collectRetransAfter(ackSeq uint64) []seqData {
 			delete(s.retransBuffer, k)
 		}
 	}
-	if s.currentRetransSize < s.bufferSizeLimit {
+	if s.bufferSizeLimit <= 0 || s.currentRetransSize < s.bufferSizeLimit {
 		s.drainCond.Broadcast()
 	}
 

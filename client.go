@@ -34,6 +34,7 @@ type Client struct {
 	reconnectCh         chan struct{}
 	connectDone         chan struct{}
 	connectOnce         sync.Once
+	connectStarted      bool
 	connectErrMu        sync.Mutex
 	connectErr          error
 	connectionStartTime time.Time
@@ -143,6 +144,21 @@ func (c *Client) Connect() error {
 // ConnectContext initiates the connection with cancellation support.
 func (c *Client) ConnectContext(ctx context.Context) error {
 	c.stateMu.Lock()
+	select {
+	case <-c.closedCh:
+		c.stateMu.Unlock()
+		return ErrClosed
+	default:
+	}
+	if c.closing {
+		c.stateMu.Unlock()
+		return ErrClosed
+	}
+	if c.connectStarted {
+		c.stateMu.Unlock()
+		return fmt.Errorf("aptcp: connect already called")
+	}
+	c.connectStarted = true
 	c.setState(StateConnecting)
 	c.disconnectTime = time.Now()
 	c.stateMu.Unlock()
@@ -181,7 +197,13 @@ func (c *Client) dial(timeout time.Duration) (net.Conn, error) {
 	}
 
 	if c.tlsConfig != nil {
-		tlsConn := tls.Client(rawConn, c.tlsConfig)
+		tlsCfg := c.tlsConfig.Clone()
+		if tlsCfg.ServerName == "" {
+			c.addrMu.Lock()
+			tlsCfg.ServerName = c.host
+			c.addrMu.Unlock()
+		}
+		tlsConn := tls.Client(rawConn, tlsCfg)
 		if err := tlsConn.HandshakeContext(dialCtx); err != nil {
 			_ = rawConn.Close()
 			return nil, err
@@ -211,17 +233,30 @@ func (c *Client) maintainConnection() {
 
 			var attemptErr error
 			dialTimeout := 3 * time.Second
-			if c.timeout < dialTimeout {
-				dialTimeout = c.timeout
+			if st == StateConnecting {
+				if rem := c.timeout - time.Since(c.connectionStartTime); rem < dialTimeout {
+					if rem <= 0 {
+						rem = time.Millisecond
+					}
+					dialTimeout = rem
+				}
+			} else {
+				if rem := c.timeout - time.Since(c.DisconnectTime()); rem < dialTimeout {
+					if rem <= 0 {
+						rem = time.Millisecond
+					}
+					dialTimeout = rem
+				}
 			}
 
 			conn, err := c.dial(dialTimeout)
 			if err != nil {
 				attemptErr = err
 			} else {
-				if c.State() == StateConnecting {
+				curState := c.State()
+				if curState == StateConnecting {
 					attemptErr = c.performInitialHandshake(conn)
-				} else if st == StateDisconnectedWaiting || st == StateResuming {
+				} else if curState == StateDisconnectedWaiting || curState == StateResuming {
 					attemptErr = c.performResume(conn)
 				} else {
 					_ = conn.Close()
@@ -311,7 +346,10 @@ func (c *Client) performInitialHandshake(conn net.Conn) error {
 	sessID := make([]byte, sessionIDLen)
 	copy(sessID, payload[:sessionIDLen])
 	serverPubBytes := payload[sessionIDLen : sessionIDLen+dhKeySize]
-	sessKey := dhSessionKey(serverPubBytes, c.dhPrivate)
+	sessKey, err := dhSessionKey(serverPubBytes, c.dhPrivate)
+	if err != nil {
+		return err
+	}
 
 	_ = conn.SetDeadline(time.Time{})
 
@@ -356,12 +394,19 @@ func (c *Client) performResume(conn net.Conn) error {
 	copy(resumeInitPayload[sessionIDLen:sessionIDLen+nonceLen], clientNonce)
 	copy(resumeInitPayload[sessionIDLen+nonceLen:], initSig)
 
-	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	stepDeadline := 5 * time.Second
+	if rem := c.timeout - time.Since(c.DisconnectTime()); rem < stepDeadline {
+		if rem <= 0 {
+			rem = time.Millisecond
+		}
+		stepDeadline = rem
+	}
+	_ = conn.SetDeadline(time.Now().Add(stepDeadline))
 	if _, err := conn.Write(packFrame(FrameResumeInit, resumeInitPayload)); err != nil {
 		return err
 	}
 
-	ftype, payload, err := readFrame(conn)
+	ftype, payload, err := readFrameWithLimit(conn, maxHandshakeFrameSize)
 	if err != nil {
 		return err
 	}
@@ -384,12 +429,19 @@ func (c *Client) performResume(conn net.Conn) error {
 	copy(resumeRespPayload[:hmacLen], clientRespSig)
 	binary.BigEndian.PutUint64(resumeRespPayload[hmacLen:], c.RecvSeq())
 
-	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	stepDeadline = 5 * time.Second
+	if rem := c.timeout - time.Since(c.DisconnectTime()); rem < stepDeadline {
+		if rem <= 0 {
+			rem = time.Millisecond
+		}
+		stepDeadline = rem
+	}
+	_ = conn.SetDeadline(time.Now().Add(stepDeadline))
 	if _, err := conn.Write(packFrame(FrameResumeResponse, resumeRespPayload)); err != nil {
 		return err
 	}
 
-	ftype, payload, err = readFrame(conn)
+	ftype, payload, err = readFrameWithLimit(conn, maxHandshakeFrameSize)
 	if err != nil {
 		return err
 	}
@@ -426,7 +478,9 @@ func (c *Client) performResume(conn net.Conn) error {
 		out := make([]byte, 8+len(item.data))
 		binary.BigEndian.PutUint64(out[:8], item.seq)
 		copy(out[8:], item.data)
-		c.SendFrame(FrameData, out)
+		if !c.SendFrame(FrameData, out) {
+			break
+		}
 	}
 	return nil
 }

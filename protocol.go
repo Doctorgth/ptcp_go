@@ -22,16 +22,20 @@ const dhPHex = "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74
 	"3995497CEA956AE515D2261898FA051015728E5A8AACAA68FFFFFFFFFFFFFFFF"
 
 const (
-	dhKeySize    = 256
-	sessionIDLen = 16
-	nonceLen     = 8
-	hmacLen      = 32
-	maxFrameSize = 64 * 1024 * 1024 // 64 MB sanity bound
+	dhKeySize             = 256
+	sessionIDLen          = 16
+	nonceLen              = 8
+	hmacLen               = 32
+	maxFrameSize          = 64 * 1024 * 1024 // 64 MB sanity bound
+	maxDataPayloadSize    = maxFrameSize - 1 - 8
+	maxHandshakeFrameSize = 4096
 )
 
 var (
-	dhP *big.Int
-	dhG = big.NewInt(2)
+	dhP     *big.Int
+	dhPSub1 *big.Int
+	dhG     = big.NewInt(2)
+	bigOne  = big.NewInt(1)
 )
 
 func init() {
@@ -40,6 +44,7 @@ func init() {
 	if !ok {
 		panic("aptcp: failed to parse DH_P prime")
 	}
+	dhPSub1 = new(big.Int).Sub(dhP, bigOne)
 }
 
 var (
@@ -132,13 +137,19 @@ func dhPublicKeyBytes(priv *big.Int) []byte {
 	return out
 }
 
-func dhSessionKey(peerPubBytes []byte, priv *big.Int) []byte {
+func dhSessionKey(peerPubBytes []byte, priv *big.Int) ([]byte, error) {
+	if len(peerPubBytes) != dhKeySize {
+		return nil, fmt.Errorf("%w: invalid DH public key length %d", ErrInvalidFrame, len(peerPubBytes))
+	}
 	peerPub := new(big.Int).SetBytes(peerPubBytes)
+	if peerPub.Cmp(bigOne) <= 0 || peerPub.Cmp(dhPSub1) >= 0 {
+		return nil, fmt.Errorf("%w: DH public key out of valid range", ErrInvalidFrame)
+	}
 	shared := new(big.Int).Exp(peerPub, priv, dhP)
 	sharedBytes := make([]byte, dhKeySize)
 	shared.FillBytes(sharedBytes)
 	sum := sha256.Sum256(sharedBytes)
-	return sum[:]
+	return sum[:], nil
 }
 
 func computeHMAC(key []byte, parts ...[]byte) []byte {
@@ -159,12 +170,16 @@ func packFrame(ftype FrameType, payload []byte) []byte {
 }
 
 func readFrame(r io.Reader) (FrameType, []byte, error) {
+	return readFrameWithLimit(r, maxFrameSize)
+}
+
+func readFrameWithLimit(r io.Reader, limit uint32) (FrameType, []byte, error) {
 	var lenBuf [4]byte
 	if _, err := io.ReadFull(r, lenBuf[:]); err != nil {
 		return 0, nil, err
 	}
 	length := binary.BigEndian.Uint32(lenBuf[:])
-	if length < 1 || length > maxFrameSize {
+	if length < 1 || length > limit {
 		return 0, nil, fmt.Errorf("%w: length %d", ErrInvalidFrame, length)
 	}
 	body := make([]byte, length)

@@ -155,7 +155,7 @@ The core logical socket struct, embedded in `Client` and returned by `Server.Acc
 * **`Send(data []byte) (bool, error)` / `Write(p []byte) (int, error)`**: Reliably buffers and sends data. Blocks on backpressure if `RetransBufferSize() >= bufferSizeLimit`. Returns `ErrClosed` if closed.
 * **`Recv(size int) ([]byte, error)` / `Read(p []byte) (int, error)`**: Reads from the inbound logical stream. Returns `(nil, io.EOF)` / `(0, io.EOF)` when the peer closes the session gracefully.
 * **`Close() error`**: Sends an authenticated `CLOSE` frame, closes the underlying connection, wakes all blocked readers/writers, and cleans up session memory.
-* **`SetBufferSizeLimit(limit int)`**: Sets the send/receive buffer limit (default: 5 MB).
+* **`SetBufferSizeLimit(limit int)`**: Sets the send/receive buffer limit (default: 5 MB). Pass `<= 0` for unlimited.
 * **`IsTLS() bool`**: Reports whether the active transport uses TLS.
 
 ### `aptcp.Client`
@@ -363,7 +363,7 @@ srv := aptcp.NewServer("0.0.0.0", 8888, 30*time.Second, srvTLS)
 * `sock.State()` — `StateConnecting`, `StateEstablished`, `StateDisconnectedWaiting`, `StateResuming`, `StateClosed`.
 * `sock.SessionID()` / `sock.SessionKey()` — идентификатор и ключ сессии.
 * `sock.IsTLS()` — используется ли TLS поверх текущего канала.
-* `sock.SetBufferSizeLimit(bytes)` — настройка лимита буфера (по умолчанию 5 МБ).
+* `sock.SetBufferSizeLimit(bytes)` — настройка лимита буфера (по умолчанию 5 МБ, `<= 0` отключает лимит).
 
 ---
 

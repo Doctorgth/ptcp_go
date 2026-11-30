@@ -95,6 +95,14 @@ func (s *Server) Close() error {
 		if s.ln != nil {
 			err = s.ln.Close()
 		}
+		for {
+			select {
+			case sock := <-s.appConnections:
+				_ = sock.Close()
+			default:
+				return
+			}
+		}
 	})
 	return err
 }
@@ -177,7 +185,7 @@ func (s *Server) handleClient(rawConn net.Conn) {
 	}
 
 	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-	ftype, payload, err := readFrame(conn)
+	ftype, payload, err := readFrameWithLimit(conn, maxHandshakeFrameSize)
 	if err != nil {
 		_ = conn.Close()
 		return
@@ -197,7 +205,11 @@ func (s *Server) handleClient(rawConn net.Conn) {
 			return
 		}
 		serverPubBytes := dhPublicKeyBytes(dhPriv)
-		sessKey := dhSessionKey(clientPubBytes, dhPriv)
+		sessKey, err := dhSessionKey(clientPubBytes, dhPriv)
+		if err != nil {
+			_ = conn.Close()
+			return
+		}
 
 		sessID := make([]byte, sessionIDLen)
 		if _, err := io.ReadFull(rand.Reader, sessID); err != nil {
@@ -282,7 +294,7 @@ func (s *Server) handleClient(rawConn net.Conn) {
 			return
 		}
 
-		respType, respPayload, err := readFrame(conn)
+		respType, respPayload, err := readFrameWithLimit(conn, maxHandshakeFrameSize)
 		if err != nil || respType != FrameResumeResponse || len(respPayload) < hmacLen+8 {
 			_ = conn.Close()
 			return
@@ -322,15 +334,19 @@ func (s *Server) handleClient(rawConn net.Conn) {
 
 		var ackPayload [8]byte
 		binary.BigEndian.PutUint64(ackPayload[:], sock.RecvSeq())
-		sock.SendFrame(FrameResumeAck, ackPayload[:])
+		ackSent := sock.SendFrame(FrameResumeAck, ackPayload[:])
 
 		sock.startReadLoop(conn, gen)
 
-		for _, item := range toReplay {
-			out := make([]byte, 8+len(item.data))
-			binary.BigEndian.PutUint64(out[:8], item.seq)
-			copy(out[8:], item.data)
-			sock.SendFrame(FrameData, out)
+		if ackSent {
+			for _, item := range toReplay {
+				out := make([]byte, 8+len(item.data))
+				binary.BigEndian.PutUint64(out[:8], item.seq)
+				copy(out[8:], item.data)
+				if !sock.SendFrame(FrameData, out) {
+					break
+				}
+			}
 		}
 		sock.sendMu.Unlock()
 

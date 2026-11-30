@@ -712,3 +712,190 @@ func TestTLSUntrustedCertFails(t *testing.T) {
 		t.Fatalf("expected untrusted cert Connect() to fail")
 	}
 }
+
+// Test 15: SetBufferSizeLimit(0) must disable limit (unlimited) instead of deadlocking Send or readLoop
+func TestSetBufferSizeLimitZeroNoDeadlock(t *testing.T) {
+	port := getFreePort(t)
+	srv := NewServer("127.0.0.1", port, 5*time.Second, nil)
+	if err := srv.Start(); err != nil {
+		t.Fatalf("srv.Start: %v", err)
+	}
+	defer srv.Close()
+
+	client, err := NewClient("127.0.0.1", port, 5*time.Second, nil)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	client.SetBufferSizeLimit(0)
+	if err := client.Connect(); err != nil {
+		t.Fatalf("client.Connect: %v", err)
+	}
+	defer client.Close()
+
+	srvSock := acceptWithTimeout(t, srv, 2*time.Second)
+	defer srvSock.Close()
+	srvSock.SetBufferSizeLimit(0)
+
+	done := make(chan error, 1)
+	go func() {
+		for i := 0; i < 5; i++ {
+			if ok, err := client.Send([]byte("msg_unlimited_")); !ok || err != nil {
+				done <- fmt.Errorf("Send %d failed: ok=%v err=%v", i, ok, err)
+				return
+			}
+		}
+		done <- nil
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("Send deadlocked with SetBufferSizeLimit(0)")
+	}
+
+	expected := bytes.Repeat([]byte("msg_unlimited_"), 5)
+	got := recvExactWithTimeout(t, srvSock, len(expected), 2*time.Second)
+	if !bytes.Equal(got, expected) {
+		t.Fatalf("unexpected received payload")
+	}
+}
+
+// Test 16: Empty Send/Write must be a no-op without consuming sequence numbers
+func TestEmptySendAndWrite(t *testing.T) {
+	port := getFreePort(t)
+	srv := NewServer("127.0.0.1", port, 5*time.Second, nil)
+	if err := srv.Start(); err != nil {
+		t.Fatalf("srv.Start: %v", err)
+	}
+	defer srv.Close()
+
+	client, err := NewClient("127.0.0.1", port, 5*time.Second, nil)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	if err := client.Connect(); err != nil {
+		t.Fatalf("client.Connect: %v", err)
+	}
+	defer client.Close()
+
+	srvSock := acceptWithTimeout(t, srv, 2*time.Second)
+	defer srvSock.Close()
+
+	if ok, err := client.Send(nil); !ok || err != nil {
+		t.Fatalf("Send(nil) failed: ok=%v err=%v", ok, err)
+	}
+	if ok, err := client.Send([]byte{}); !ok || err != nil {
+		t.Fatalf("Send(empty) failed: ok=%v err=%v", ok, err)
+	}
+	if n, err := client.Write([]byte{}); n != 0 || err != nil {
+		t.Fatalf("Write(empty) failed: n=%d err=%v", n, err)
+	}
+	if client.SendSeq() != 0 {
+		t.Fatalf("expected SendSeq=0 after empty sends, got %d", client.SendSeq())
+	}
+
+	payload := []byte("real data")
+	if ok, err := client.Send(payload); !ok || err != nil {
+		t.Fatalf("Send(payload) failed: ok=%v err=%v", ok, err)
+	}
+	got := recvExactWithTimeout(t, srvSock, len(payload), 2*time.Second)
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("expected %q, got %q", payload, got)
+	}
+}
+
+// Test 17: Payloads larger than maxFrameSize (>64 MB) must be chunked cleanly without disconnect loops
+func TestLargePayloadChunkingOverMaxFrameSize(t *testing.T) {
+	port := getFreePort(t)
+	srv := NewServer("127.0.0.1", port, 10*time.Second, nil)
+	if err := srv.Start(); err != nil {
+		t.Fatalf("srv.Start: %v", err)
+	}
+	defer srv.Close()
+
+	client, err := NewClient("127.0.0.1", port, 10*time.Second, nil)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	if err := client.Connect(); err != nil {
+		t.Fatalf("client.Connect: %v", err)
+	}
+	defer client.Close()
+
+	srvSock := acceptWithTimeout(t, srv, 2*time.Second)
+	defer srvSock.Close()
+
+	totalSize := maxFrameSize + 1024
+	payload := make([]byte, totalSize)
+	for i := range payload {
+		payload[i] = byte(i)
+	}
+
+	sendErr := make(chan error, 1)
+	go func() {
+		ok, err := client.Send(payload)
+		if !ok || err != nil {
+			sendErr <- fmt.Errorf("Send failed: ok=%v err=%v", ok, err)
+			return
+		}
+		sendErr <- nil
+	}()
+
+	got := recvExactWithTimeout(t, srvSock, totalSize, 10*time.Second)
+	if err := <-sendErr; err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("large payload mismatch")
+	}
+	if client.SendSeq() < 2 {
+		t.Fatalf("expected payload > maxFrameSize to be split into >= 2 chunks, got %d", client.SendSeq())
+	}
+}
+
+// Test 18: Server must reject degenerate DH public keys (0 or 1)
+func TestInvalidDHPublicKeyRejected(t *testing.T) {
+	port := getFreePort(t)
+	srv := NewServer("127.0.0.1", port, 5*time.Second, nil)
+	if err := srv.Start(); err != nil {
+		t.Fatalf("srv.Start: %v", err)
+	}
+	defer srv.Close()
+
+	for _, badByte := range []byte{0, 1} {
+		conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 2*time.Second)
+		if err != nil {
+			t.Fatalf("net.DialTimeout: %v", err)
+		}
+		badPub := make([]byte, dhKeySize)
+		badPub[dhKeySize-1] = badByte
+		if _, err := conn.Write(packFrame(FrameHandshakeInit, badPub)); err != nil {
+			_ = conn.Close()
+			t.Fatalf("conn.Write: %v", err)
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		buf := make([]byte, 64)
+		n, err := conn.Read(buf)
+		_ = conn.Close()
+		if n != 0 || err == nil {
+			t.Fatalf("expected server to close connection on DH key %d, got n=%d err=%v", badByte, n, err)
+		}
+	}
+}
+
+// Test 19: Calling Connect() after Close() must fail cleanly with ErrClosed
+func TestClientConnectAfterCloseFails(t *testing.T) {
+	client, err := NewClient("127.0.0.1", getFreePort(t), 2*time.Second, nil)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	if err := client.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := client.Connect(); !errors.Is(err, ErrClosed) {
+		t.Fatalf("expected ErrClosed, got %v", err)
+	}
+}
